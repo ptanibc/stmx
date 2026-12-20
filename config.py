@@ -69,6 +69,11 @@ BASE_URL: str = (
 # ── Server ─────────────────────────────────────────────────────────────
 PORT: int = int(os.getenv("PORT", "10000") or 10000)
 
+# ── Speed helpers ──────────────────────────────────────────────────────
+# Extra download connections (har ek ~1.5-2 MB/s deta hai). 512 MB RAM
+# wale free tiers par 2 theek; powerful machine par 4 bhi chal jata hai.
+PARALLEL_CLIENTS: int = max(0, int(os.getenv("PARALLEL_CLIENTS", "2") or 2))
+
 
 def validate() -> None:
     """Bot start hone se pehle zaroori vars check karo."""

@@ -69,6 +69,7 @@ def _urls(info: MediaInfo) -> dict:
         "watch": f"{base}/?v={token}",
         "stream": stream,
         "mp4": f"{base}/?s={token}&m=1",  # on-the-fly MP4 remux (browser playback)
+        "probe": f"{base}/?s={token}&probe=1",  # JSON info (audio tracks etc.)
         "dl": f"{base}/?s={token}&n={name}&dl=1",
         "vlc": "vlc://" + stream,
     }
@@ -128,19 +129,29 @@ def _browser_playable(info: MediaInfo) -> bool:
     return not needs_remux(info)
 
 
-async def _probe_codecs(client, info: MediaInfo) -> dict:
-    """Pehle ~6MB se ffprobe karke video/audio codec ke naam lao.
+async def _probe_codecs(client, info: MediaInfo, pool=None) -> dict:
+    """Pehle ~6MB se ffprobe karke codecs + audio tracks (languages) lao.
 
-    Fail hone par {} return karta hai — tab ffmpeg default copy use karega.
+    Result 15 min cache hota hai (har request par 6MB re-fetch nahi).
+    Fail hone par {} — tab ffmpeg safe-copy mode use karega.
     """
     import tempfile
+    import time
+    import os as _os
+
+    cache_key = (info.chat_id, info.message_id)
+    cached = _PROBE_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < _PROBE_TTL:
+        return cached[1]
 
     path = ""
     try:
         with tempfile.NamedTemporaryFile(suffix=".probe", delete=False) as tf:
             path = tf.name
             got = 0
-            async for chunk in streamer.iter_range(client, info, 0, 6 * 1024 * 1024 - 1):
+            async for chunk in streamer.iter_range(
+                client, info, 0, 6 * 1024 * 1024 - 1, pool=pool
+            ):
                 tf.write(chunk)
                 got += len(chunk)
                 if got >= 6 * 1024 * 1024:
@@ -155,25 +166,62 @@ async def _probe_codecs(client, info: MediaInfo) -> dict:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
         data = json_mod.loads(out.decode() or "{}")
         codecs = {}
+        tracks = []
         for st in data.get("streams", []):
             key = st.get("codec_type")
+            name = (st.get("codec_name") or "").lower()
             if key in ("video", "audio") and key not in codecs:
-                codecs[key] = (st.get("codec_name") or "").lower()
+                codecs[key] = name
+            if key == "audio":
+                lang = ((st.get("tags") or {}).get("language") or "und").lower()
+                tracks.append({
+                    "n": len(tracks),  # -map 0:a:N ka N
+                    "lang": lang,
+                    "codec": name,
+                    "default": bool((st.get("disposition") or {}).get("default")),
+                })
+        codecs["tracks"] = tracks
+        _PROBE_CACHE[cache_key] = (time.time(), codecs)
         return codecs
     except Exception as e:
         log.debug("Probe fail (%s) — copy mode use hoga", e)
         return {}
     finally:
         if path:
-            import os
             try:
-                os.unlink(path)
+                _os.unlink(path)
             except OSError:
                 pass
 
 
-def _remux_cmd(codecs: dict) -> list:
-    """ffmpeg args: video copy, audio compatible ho to copy warna AAC re-encode."""
+_PROBE_CACHE: dict = {}
+_PROBE_TTL = 900  # 15 min
+
+# ISO 639-2 → readable (common movie-audio languages)
+LANG_NAMES = {
+    "hin": "Hindi", "tam": "Tamil", "tel": "Telugu", "eng": "English",
+    "mal": "Malayalam", "kan": "Kannada", "ben": "Bengali", "urd": "Urdu",
+    "pun": "Punjabi", "mar": "Marathi", "guj": "Gujarati", "mlt": "Multi",
+    "und": "Unknown", "jpn": "Japanese", "kor": "Korean", "chi": "Chinese",
+    "spa": "Spanish", "fre": "French", "ger": "German", "ara": "Arabic",
+}
+
+
+def _track_label(t: dict) -> str:
+    name = LANG_NAMES.get(t["lang"], t["lang"].upper())
+    label = f"Track {t['n'] + 1}: {name}"
+    if t.get("default"):
+        label += " (Default)"
+    return label
+
+
+def _remux_cmd(codecs: dict, a_pos: int = 0) -> list:
+    """ffmpeg args: video copy, audio compatible (AAC) ho to copy warna AAC re-encode.
+
+    a_pos = kaunsa audio track (0 = pehla, probe ke order me).
+    Note: sirf AAC copy hota hai — MP3/AC3 ko bhi AAC me convert karte
+    hain (MP3-in-MP4 par kuch browsers, khaas Safari, atak jaate hain).
+    """
     tail = [
         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
         "-f", "mp4", "pipe:1",
@@ -183,21 +231,21 @@ def _remux_cmd(codecs: dict) -> list:
         # (optional maps — audio-only file par bhi error nahi aayega)
         return [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-            "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", *tail,
+            "-map", "0:v:0?", "-map", f"0:a:{a_pos}?", "-c", "copy", *tail,
         ]
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0"]
     if "video" in codecs:
-        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+        cmd += ["-map", "0:v:0", "-map", f"0:a:{a_pos}?"]
         cmd += ["-c:v", "copy"]
-        if codecs.get("audio") in ("aac", "mp3", "alac"):
+        if codecs.get("audio") == "aac":
             cmd += ["-c:a", "copy"]
         else:
             cmd += ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
     else:  # probe ne confirm kiya — audio-only file
-        if codecs.get("audio") in ("aac", "mp3", "alac"):
-            cmd += ["-map", "0:a:0", "-c:a", "copy"]
+        if codecs.get("audio") == "aac":
+            cmd += ["-map", f"0:a:{a_pos}", "-c:a", "copy"]
         else:
-            cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"]
+            cmd += ["-map", f"0:a:{a_pos}", "-c:a", "aac", "-b:a", "160k"]
     return cmd + tail
 
 
@@ -206,11 +254,18 @@ async def _serve_remux(request: web.Request, info: MediaInfo) -> web.StreamRespo
     if request.method == "HEAD":
         return web.Response(status=200, headers={"Content-Type": "video/mp4"})
 
-    codecs = await _probe_codecs(request.app["client"], info)
-    cmd = _remux_cmd(codecs)
+    codecs = await _probe_codecs(request.app["client"], info, pool=request.app.get("pool"))
+    tracks = codecs.get("tracks") or []
+    try:
+        a_pos = int(request.query.get("a", "0") or 0)
+    except ValueError:
+        a_pos = 0
+    if a_pos < 0 or (tracks and a_pos >= len(tracks)):
+        a_pos = 0
+    cmd = _remux_cmd(codecs, a_pos)
     log.info(
-        "Remux start: %s (probe: %s) — %s",
-        info.file_name, codecs or "fail", " ".join(cmd[cmd.index("-i") + 2:]),
+        "Remux start: %s (audio track %d/%s) — %s",
+        info.file_name, a_pos + 1, len(tracks) or "?", " ".join(cmd[cmd.index("-i") + 2:]),
     )
 
     resp = web.StreamResponse(
@@ -233,7 +288,8 @@ async def _serve_remux(request: web.Request, info: MediaInfo) -> web.StreamRespo
     async def feed_input():
         try:
             async for chunk in streamer.iter_range(
-                request.app["client"], info, 0, (1 << 62) - 1
+                request.app["client"], info, 0, (1 << 62) - 1,
+                pool=request.app.get("pool"),
             ):
                 proc.stdin.write(chunk)
                 await proc.stdin.drain()
@@ -437,6 +493,9 @@ h1{font-size:clamp(.98rem,3.6vw,1.18rem);line-height:1.45;word-break:break-word;
 .pbtn.mx{background:linear-gradient(180deg,#2b57c8,#1d3f9e);border-color:#3d6ae0}
 .pbtn.vlc{background:linear-gradient(180deg,#c96f14,#a35308);border-color:#e28a2b}
 .icon{width:26px;height:26px;border-radius:8px;background:rgba(255,255,255,.2);display:inline-flex;align-items:center;justify-content:center;font-size:13px}
+.audrow{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:10px}
+.audlabel{font-size:clamp(.82rem,3vw,.92rem);font-weight:700;color:var(--txt);white-space:nowrap}
+.audsel{flex:1;min-height:42px;background:#0b0b12;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:clamp(.85rem,3vw,.95rem);font-family:inherit;outline:none;-webkit-appearance:none;appearance:none}
 .dl{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;min-height:56px;border-radius:14px;background:linear-gradient(180deg,#ee4b63,#d32f4b);color:#fff;font-weight:800;font-size:clamp(1rem,3.4vw,1.12rem);text-decoration:none;margin:4px 0 12px;box-shadow:0 8px 24px rgba(227,49,78,.25)}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
 .ghost{display:flex;align-items:center;justify-content:center;gap:8px;min-height:46px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--txt);font-weight:600;font-size:clamp(.85rem,3vw,.95rem);text-decoration:none;cursor:pointer;font-family:inherit}
@@ -451,10 +510,11 @@ ul.f{line-height:1.95;color:var(--mut);padding-left:1.1em}
 """
 
 # Platform-aware external-player buttons (Android intent / iOS vlc://)
+# + audio track selector (probe JSON se bharta hai, switch par remux URL)
 PLAYER_JS = Template(
     """<script>
 (function(){
-var u="$STREAMURL";
+var u="$STREAMURL",mp4="$MP4URL";
 var ua=navigator.userAgent||"";
 var ios=/iPhone|iPad|iPod/i.test(ua)||(ua.indexOf("Macintosh")>-1&&navigator.maxTouchPoints>1);
 var and=/Android/i.test(ua);
@@ -464,6 +524,29 @@ if(vlc){vlc.href=ios?("vlc://"+u):("intent://"+rest+"#Intent;scheme=https;packag
 if(mx){mx.href="intent://"+rest+"#Intent;scheme=https;package=com.mxtech.videoplayer.ad;end";}
 if(ios&&mx){mx.style.display="none";apps.className="apps single";}
 if(!ios&&!and&&apps){apps.style.display="none";}
+var sel=document.getElementById("audsel"),row=document.getElementById("audrow");
+if(sel&&row){
+fetch("$PROBEURL").then(function(r){return r.json()}).then(function(d){
+var tr=(d&&d.tracks)||[];
+if(tr.length>1){
+row.style.display="flex";
+tr.forEach(function(t,i){
+var o=document.createElement("option");
+o.value=i;o.textContent=t.label||("Track "+(i+1)+" ("+t.lang+")");
+if(t.default){o.selected=true;}
+sel.appendChild(o);
+});
+var v=document.querySelector("video");
+var def=tr.findIndex(function(t){return t.default});
+if(def>0&&v&&!v.currentTime){v.src=mp4+"&a="+def+"&cb="+Date.now();v.load();}
+sel.onchange=function(){
+if(!v){v=document.querySelector("video");if(!v)return;}
+v.src=mp4+"&a="+sel.value+"&cb="+Date.now();
+v.load();v.play();
+};
+}
+}).catch(function(){});
+}
 })();
 </script>"""
 )
@@ -534,6 +617,9 @@ def render_watch_page(info: MediaInfo, urls: dict, bot_username: str) -> str:
         f"<h1>{html_mod.escape(info.file_name)}</h1>"
         f"{chips}"
         f"{_player_block(info, urls)}"
+        f'<div class="audrow" id="audrow" style="display:none">'
+        f'<span class="audlabel">🔊 Audio Track</span>'
+        f'<select class="audsel" id="audsel"></select></div>'
         '<div class="apps" id="apps">'
         '<a class="pbtn mx" id="mxBtn" href="#" rel="nofollow"><span class="icon">▶</span>MX Player</a>'
         '<a class="pbtn vlc" id="vlcBtn" href="#"><span class="icon">▶</span>VLC Player</a>'
@@ -550,7 +636,11 @@ def render_watch_page(info: MediaInfo, urls: dict, bot_username: str) -> str:
         "📺 <b>Manual VLC:</b> VLC → Media → Open Network Stream → ye link paste karo: "
         f"<code>{urls['stream']}</code>"
         "</div>"
-        + str(PLAYER_JS.substitute(STREAMURL=urls["stream"]))
+        + str(
+            PLAYER_JS.substitute(
+                STREAMURL=urls["stream"], MP4URL=urls["mp4"], PROBEURL=urls["probe"]
+            )
+        )
     )
     return PAGE_TEMPLATE.substitute(
         TITLE=html_mod.escape(info.file_name),
@@ -654,6 +744,21 @@ async def _serve_query(request: web.Request) -> web.StreamResponse:
             content_type="text/html",
         )
 
+    # probe=1 → JSON info (audio tracks etc.) — watch page ka dropdown isse bharta hai
+    if request.query.get("probe") == "1":
+        err, info = await _load_query_info(request)
+        if err:
+            return err
+        codecs = await _probe_codecs(request.app["client"], info, pool=request.app.get("pool"))
+        tracks = [{**t, "label": _track_label(t)} for t in (codecs.get("tracks") or [])]
+        return web.json_response({
+            "ok": True,
+            "video": codecs.get("video"),
+            "audio": codecs.get("audio"),
+            "tracks": tracks,
+            "remux": bool(FFMPEG),
+        })
+
     # m=1 → on-the-fly MP4 remux (MKV/AVI ko browser me chalane ke liye)
     if request.query.get("m") == "1":
         if not FFMPEG:
@@ -751,7 +856,10 @@ async def _serve_media(request: web.Request, info: MediaInfo, as_attachment: boo
 
     await resp.prepare(request)
     try:
-        async for chunk in streamer.iter_range(request.app["client"], info, start, end):
+        async for chunk in streamer.iter_range(
+            request.app["client"], info, start, end,
+            pool=request.app.get("pool"),
+        ):
             await resp.write(chunk)
         await resp.write_eof()
     except (ConnectionResetError, asyncio.CancelledError):
@@ -806,21 +914,51 @@ async def main():
     await bot.start()
     username = (bot.me.username if bot.me else None) or "this_bot"
 
+    # Speed helper clients — ek MTProto session ~1.5-2 MB/s par capped hai;
+    # har helper = apna connection (n helpers ≈ n x speed). Sab same bot
+    # token par login hote hain, no_updates=True (sirf download ke liye).
+    helpers = []
+    for i in range(config.PARALLEL_CLIENTS):
+        try:
+            h = Client(
+                f"fsb-helper-{i}",
+                api_id=config.API_ID,
+                api_hash=config.API_HASH,
+                bot_token=config.BOT_TOKEN,
+                workers=4,
+                sleep_threshold=10,
+                in_memory=True,
+                no_updates=True,
+            )
+            await h.start()
+            helpers.append(h)
+        except Exception as e:
+            log.warning("Helper client %d start nahi hua (%s) — bina iske chalega", i, e)
+    pool = streamer.HelperPool(helpers)
+    log.info("Speed pool: %d helper clients", len(pool))
+
     app = create_app(bot, username)
+    app["pool"] = pool
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", config.PORT)
     await site.start()
     log.info(
-        "Bot ready ✅  web: 0.0.0.0:%s | base_url: %s | auth_users: %s",
+        "Bot ready ✅  web: 0.0.0.0:%s | base_url: %s | auth_users: %s | helpers: %d",
         config.PORT,
         config.BASE_URL or "(BASE_URL set nahi hai!)",
         len(config.AUTH_USERS) or "PUBLIC",
+        len(pool),
     )
     try:
         await idle()
     finally:
         await runner.cleanup()
+        for h in helpers:
+            try:
+                await h.stop()
+            except Exception:
+                pass
         await bot.stop()
 
 
