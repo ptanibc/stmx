@@ -1,0 +1,19 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Pyrogram session (sensitive!)
+*.session
+*.session-journal
+
+# OS
+.DS_Store
+Thumbs.db
+
+# ZCode Sites deploy artifacts
+.zcode-site/

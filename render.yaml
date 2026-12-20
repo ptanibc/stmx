@@ -1,0 +1,15 @@
+# Render Blueprint — https://render.com/docs/blueprint_spec
+services:
+  - type: web
+    name: stmx-app
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      # pin for reproducible builds (prebuilt wheels)
+      - key: PYTHON_VERSION
+        value: 3.10.14
+      # app config is baked into config.py / _defaults.py — no dashboard
+      # entries required. Optional overrides can be added here if needed.
